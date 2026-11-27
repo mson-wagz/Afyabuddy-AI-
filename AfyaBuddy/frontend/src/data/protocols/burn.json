@@ -1,0 +1,21 @@
+{
+    "id": "burn",
+    "title": "Burn treatment",
+    "keywords": ["burn", "burned", "scald", "hot water", "fire", "moto", "kuungua"],
+    "steps": [
+      "Move away from the heat source.",
+      "Cool the burn under cool running water for 20 minutes.",
+      "Remove rings or tight items near the burn before swelling starts.",
+      "Cover loosely with a clean non-fluffy cloth or cling film."
+    ],
+    "do_not": [
+      "Do not apply ice, butter, toothpaste or oil.",
+      "Do not burst blisters."
+    ],
+    "seek_help_if": [
+      "The burn is larger than the person's palm, on the face, hands, genitals or joints.",
+      "The burn is deep, white or charred.",
+      "The person is a baby or child."
+    ],
+    "source": "Replace with your cited source, e.g. Red Cross first aid guidance"
+  }
