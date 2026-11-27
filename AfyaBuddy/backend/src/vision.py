@@ -8,25 +8,23 @@ from google.genai import types
 
 log = logging.getLogger(__name__)
 
-# --- Gemini client (created on first use, so a missing key can't crash the whole app at startup) ---
+# --- Client (created on first use, so a missing key can't crash the whole app at startup) ---
 _client = None
 
 def get_client():
     global _client
     if _client is None:
-        _client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        _client = genai.Client(
+            api_key=os.environ["GEMINI_API_KEY"],
+            # Don't let one slow request hang a live call (milliseconds)
+            http_options=types.HttpOptions(timeout=int(os.getenv("GEMMA_TIMEOUT_MS", "20000"))),
+        )
     return _client
 
-# --- Models to try, in order. "backboard" is a special entry handled by _generate_backboard. ---
-# Set GEMINI_MODEL in the Modal secret to change the first choice.
-# Verify Gemini names once with: [m.name for m in get_client().models.list()]
-MODELS = [m for m in [
-    os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
-    "backboard",
-    "gemini-flash-latest",
-    "gemini-flash-lite-latest",
-    os.getenv("GEMMA_MODEL", "gemma-4-26b-a4b-it"),   # handled differently in _generate
-] if m]
+# --- Model: Gemma only. Set GEMMA_MODEL in the Modal secret to change it. ---
+# `or` (not a getenv default) so an empty GEMMA_MODEL= line still falls back to the default.
+# Verify the name once with: [m.name for m in get_client().models.list()]
+GEMMA_MODEL = os.getenv("GEMMA_MODEL") or "gemma-4-26b-a4b-it"
 
 Action = Literal["call_emergency_number", "sms_contacts", "call_contact", "find_clinics", "call_hospital"]
 
@@ -84,12 +82,28 @@ def fallback(language="en") -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Helpers for models without native system prompt / JSON mode (Gemma, Backboard)
+# Helpers: Gemma and Backboard take the system prompt and JSON schema in the prompt
 # ---------------------------------------------------------------------------
 
 def _strip_fences(text: str) -> str:
     """Remove ```json fences that models without JSON mode often add."""
     return re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip())
+
+
+def _extract_json(text: str) -> str:
+    """Pull the JSON object out of model output that may have text before or after it
+    (reasoning, 'Here is the JSON:', code fences). Raises if there is no valid JSON."""
+    text = _strip_fences(text)
+    start, end = text.find("{"), text.rfind("}")
+    try:
+        if start == -1 or end <= start:
+            raise ValueError("no JSON object found")
+        candidate = text[start:end + 1]
+        json.loads(candidate)
+        return candidate
+    except Exception:
+        log.warning("Model output was not valid JSON: %r", text[:200])
+        raise
 
 
 def _json_instruction(system, schema) -> str:
@@ -101,7 +115,7 @@ def _json_instruction(system, schema) -> str:
 
 
 def _gemma_contents(contents, system, schema):
-    """Gemma path: fold the system prompt and JSON schema into the first user turn (non-mutating)."""
+    """Fold the system prompt and JSON schema into the first user turn (non-mutating)."""
     instruction = _json_instruction(system, schema)
     contents = list(contents)
     first = contents[0]
@@ -116,7 +130,7 @@ def _gemma_contents(contents, system, schema):
 
 
 # ---------------------------------------------------------------------------
-# Backboard path
+# Backboard: optional last-resort fallback if Gemma fails
 # ---------------------------------------------------------------------------
 
 _bb_assistant_id = None   # created once, reused for every call
@@ -211,10 +225,11 @@ def _generate_backboard(contents, system, schema):
                 except OSError:
                     pass
 
-    out = _run_async(run)
+    timeout = float(os.getenv("BACKBOARD_TIMEOUT", "20"))   # seconds
+    out = _run_async(lambda: asyncio.wait_for(run(), timeout=timeout))
     if not out:
         raise ValueError("Backboard returned an empty response.")
-    return SimpleNamespace(text=_strip_fences(out))
+    return SimpleNamespace(text=_extract_json(out))
 
 
 # ---------------------------------------------------------------------------
@@ -222,42 +237,57 @@ def _generate_backboard(contents, system, schema):
 # ---------------------------------------------------------------------------
 
 def _generate(contents, system=SYSTEM_PROMPT, schema=Assessment, temperature=0.3):
-    """One model call with structured output. One attempt per model, then move on.
-
-    This is used on live calls, so we switch models immediately instead of
-    sleeping and retrying a model that is overloaded.
-    """
-    last_err = None
-    for model in dict.fromkeys(MODELS):               # dedupe, keep order
-        try:
-            if model == "backboard":
-                if not _backboard_enabled():
-                    continue
+    """Pick the model order. With VISION_BACKEND=backboard, Backboard goes first, unless a
+    photo is attached and Backboard can't view photos (then Gemma goes first)."""
+    tried_backboard = False
+    if os.getenv("VISION_BACKEND", "gemma").strip().lower() == "backboard" and _backboard_enabled():
+        _, images = _flatten(contents)
+        vision_on = os.getenv("BACKBOARD_VISION", "").lower() in ("1", "true", "yes")
+        if not images or vision_on:
+            tried_backboard = True
+            try:
                 return _generate_backboard(contents, system, schema)
+            except Exception as e:
+                log.warning("Call failed on backboard: %s", str(e)[:200])
+    return _generate_gemma_first(contents, system, schema, temperature,
+                                 use_backboard=not tried_backboard)
 
-            if model.startswith("gemma"):
-                resp = get_client().models.generate_content(
-                    model=model,
-                    contents=_gemma_contents(contents, system, schema),
-                    config=types.GenerateContentConfig(temperature=temperature),
-                )
-                return SimpleNamespace(text=_strip_fences(resp.text))
 
-            return get_client().models.generate_content(
-                model=model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system,
-                    response_mime_type="application/json",
-                    response_schema=schema,
-                    temperature=temperature,
-                ),
+def _generate_gemma_first(contents, system=SYSTEM_PROMPT, schema=Assessment, temperature=0.3,
+                          use_backboard=True):
+    """Ask Gemma for a JSON answer. If Gemma fails (or returns something that isn't
+    JSON), try Backboard if it is configured, otherwise raise."""
+    last_err = None
+
+    # 1) Gemma: one quick retry if the service is overloaded
+    for attempt in range(2):
+        try:
+            resp = get_client().models.generate_content(
+                model=GEMMA_MODEL,
+                contents=_gemma_contents(contents, system, schema),
+                config=types.GenerateContentConfig(temperature=temperature),
             )
+            text = _extract_json(resp.text)
+            json.loads(text)                      # not JSON -> raise, so we fall through
+            return SimpleNamespace(text=text)
         except Exception as e:
             last_err = e
-            log.warning("Call failed on %s: %s", model, str(e)[:200])
+            msg = str(e)
+            log.warning("Call failed on %s (attempt %d): %s", GEMMA_MODEL, attempt + 1, msg[:200])
+            if attempt == 0 and ("503" in msg or "429" in msg or "UNAVAILABLE" in msg):
+                time.sleep(1.0)
+                continue
+            break
 
-    raise last_err or RuntimeError("No models available")
+    # 2) Backboard (optional last resort)
+    if use_backboard and _backboard_enabled():
+        try:
+            return _generate_backboard(contents, system, schema)
+        except Exception as e:
+            last_err = e
+            log.warning("Call failed on backboard: %s", str(e)[:200])
+
+    raise last_err
 
 
 def assess(image_bytes: bytes | None, description: str, language: str = "en") -> dict:
